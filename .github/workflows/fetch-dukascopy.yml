@@ -28,7 +28,8 @@ on:
         description: "ONLY to redo instruments whose data was wrong: ids separated by comma, e.g. xaggbp,xaghkd,xaghuf (their stored pack is deleted, they start again). Normally empty."
         default: ""
   schedule:
-    - cron: "23 3 * * 1"
+    - cron: "23 3 * * 1"      # weekly: all categories (new days + repair)
+    - cron: "41 */8 * * *"    # every 8 hours: restarts the metals chain if it was broken (e.g. a GitHub internal error); does nothing when everything is up to date
 
 permissions:
   contents: write
@@ -40,7 +41,7 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  CATEGORY: ${{ inputs.category || 'all' }}
+  CATEGORY: ${{ inputs.category || (github.event.schedule == '23 3 * * 1' && 'all' || 'metals') }}
   SHARDS: ${{ inputs.shards || '6' }}
   WORKERS: ${{ inputs.workers || '3' }}
   BUDGET_HOURS: ${{ inputs.budget_hours || '5.3' }}
@@ -146,7 +147,8 @@ jobs:
                   start = rs.get("real_first_day", "") if verdict in ("OK_CONFIRMED", "M1_FOUND") and rs.get("best_timeframe", "m1") == "m1" else ""
                   row = index.get(i)
                   if row and row.get("status") == "SUSPECT_SCALE": continue
-                  rep = sorted({g["day"] for g in gapfile.get(i, []) if i not in reset and int(g.get("tries") or 0) < MAXTRY and (not g.get("last_try") or g["last_try"] <= str(TODAY() - datetime.timedelta(days=WAIT)))
+                  first_day = (row or {}).get("first_utc", "")[:10]
+                  rep = sorted({g["day"] for g in gapfile.get(i, []) if first_day and g["day"] > first_day and i not in reset and int(g.get("tries") or 0) < MAXTRY and (not g.get("last_try") or g["last_try"] <= str(TODAY() - datetime.timedelta(days=WAIT)))
                                 and (g["what"].startswith("ONLY") or datetime.date.fromisoformat(g["day"]).weekday() < 5)})
                   finished = bool(row and row.get("status") in ("COMPLETE", "NO_DATA") and row.get("checked_through", "") >= str(y))
                   if finished and not rep: continue
@@ -363,7 +365,7 @@ jobs:
                   except Exception as e:
                       ex = None; notes.append(f"{i}: load error {e}")
                   heal = bool(ex) and FROM_NEW[0]
-                  failed = False; suspect = False
+                  failed = False; suspect = False; probed = False
                   last_day = datetime.datetime.fromtimestamp(int(ex[1][ex[0][0]][-1]), UTC).date() if ex else None
                   ct = datetime.date.fromisoformat(inst["checked_through"]) if inst.get("checked_through") else None
                   nxt = max([d for d in (last_day, ct) if d] or [None]) if (last_day or ct) else None
@@ -382,6 +384,21 @@ jobs:
                       print(f"  uploaded {base}: {len(merged[1][merged[0][0]]):,} rows, {len(blob) / 1e6:.2f} MB", flush=True)
 
                   while nxt <= y and time.time() < DEADLINE and not S["stop"]:
+                      if ex is None and not pend and (nxt - datetime.date.fromisoformat(inst["start"])).days >= 30 and not probed:
+                          probed = True                                   # no candle at all after 30 days: look for the first month with data (one weekday per month)
+                          dm = nxt.replace(day=1); found = None; stop_probe = False
+                          while dm <= y and found is None:
+                              dm = (dm + datetime.timedelta(days=32)).replace(day=1); pd = dm + datetime.timedelta(days=11)
+                              while pd.weekday() >= 5: pd += datetime.timedelta(days=1)
+                              if pd > y: break
+                              pr, _ = old_days(i, [pd], df, dec)
+                              if (pd, "BID") not in pr or (pd, "ASK") not in pr: stop_probe = True; break      # unanswered: try again in the next run
+                              if pr[(pd, "BID")] is not None and pr[(pd, "ASK")] is not None: found = pd
+                          if found:
+                              nn = max(nxt, found - datetime.timedelta(days=62))
+                              notes.append(f"{i}: no data before about {found}; skipped from {nxt} to {nn}"); print(notes[-1], flush=True); nxt = nn; checked = nxt - datetime.timedelta(days=1); safe_checked = checked
+                          elif not stop_probe: notes.append(f"{i}: probe found no month with data until {y}"); print(notes[-1], flush=True)
+                          continue
                       chunk = [nxt + datetime.timedelta(days=k) for k in range(30) if nxt + datetime.timedelta(days=k) <= y]
                       res = None
                       if new_host_open():
@@ -407,12 +424,23 @@ jobs:
                               nodata_wd += d.weekday() < 5
                               gaps.append({"symbol": i, "day": str(d), "what": "NO_DATA_BOTH_SIDES" if b is None and a is None else ("ONLY_BID" if a is None else "ONLY_ASK")})
                       ref = float(pend[n0 - 1][4]) if n0 else (float(ex[1]["bid_close"][-1]) if ex else None)       # last known price
-                      if len(pend) > n0 and ref:
-                          med = float(np.median([float(r[4]) for r in pend[n0:]]))
-                          if not (0.25 <= med / ref <= 4):                      # price jumps by more than 4x between blocks = wrong scale / bad data: do NOT store it
-                              del pend[n0:]; del gaps[g0:]; suspect = True
-                              notes.append(f"{i}: SUSPECT_SCALE at {good[0]}: price {ref} -> median {med}; block not stored"); print(notes[-1], flush=True); break
+                      if len(pend) > n0:
+                          byday = collections.OrderedDict()
+                          for k in range(n0, len(pend)): byday.setdefault(int(pend[k][0]) // 86400, []).append(float(pend[k][4]))
+                          prev, cut = ref, None
+                          for dn, vals in byday.items():                    # day by day: a jump by more than 4x between days = wrong scale / bad data
+                              m = float(np.median(vals))
+                              if prev is not None and not (0.25 <= m / prev <= 4): cut = (dn, prev, m); break
+                              prev = m
+                          if cut:
+                              cday = datetime.date(1970, 1, 1) + datetime.timedelta(days=cut[0])
+                              k0 = next(k for k in range(n0, len(pend)) if int(pend[k][0]) // 86400 == cut[0]); del pend[k0:]
+                              gaps[:] = [g for g in gaps[:g0] + [g for g in gaps[g0:] if g["day"] < str(cday)]]
+                              suspect = True; notes.append(f"{i}: SUSPECT_SCALE at {cday}: price {cut[1]:.4f} -> {cut[2]:.4f}; stored only the days before it"); print(notes[-1], flush=True)
+                              good = [d for d in good if d < cday]
+                              if not good: break
                       checked = good[-1]; nxt = checked + datetime.timedelta(days=1)
+                      if suspect: break
                       if time.time() - flushed > 45 * 60:
                           try: flush()
                           except Exception as e: failed = True; notes.append(f"{i}: upload/pack failed: {str(e)[:100]}"); break
