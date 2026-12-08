@@ -1,0 +1,111 @@
+name: dukascopy-tf-probe
+
+# One-time test (manual): does the OLD Dukascopy host have 1-minute, hourly or daily files for the early years of the instruments
+# whose 1-minute history starts much later than claimed (xagmxn, xagaud, xagdkk, xagnzd, xagtry, xagsgd)? Result = table in the run Summary.
+# Press Run workflow, nothing to fill in. About 30-50 minutes. It does not touch any data.
+on:
+  workflow_dispatch:
+    inputs:
+      ids:
+        description: "instruments"
+        default: "xagmxn,xagaud,xagdkk,xagnzd,xagtry,xagsgd,xagusd"
+      workers:
+        description: "parallel requests"
+        default: "6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dukascopy-tf-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Write script
+        run: |
+          cat > tfprobe.py <<'PYEOF_TF'
+          # Which Dukascopy OLD-host files exist for early years? minute (daily file), hour (monthly file), day (yearly file); plus min_5/15/30 name test.
+          import os, sys, time, struct, lzma, csv, datetime, urllib.request, urllib.error, threading
+          from concurrent.futures import ThreadPoolExecutor
+          IDS = os.environ.get("IDS", "xagmxn,xagaud,xagdkk,xagnzd,xagtry,xagsgd,xagusd").split(",")
+          Y0, Y1 = int(os.environ.get("Y0", "2011")), int(os.environ.get("Y1", "2024"))
+          WORKERS, BUDGET = int(os.environ.get("WORKERS", "6")), float(os.environ.get("BUDGET_MIN", "50")) * 60
+          T0 = time.time(); lock = threading.Lock(); out = []
+          def get(url):
+              why = ""
+              for a in range(6):
+                  if time.time() - T0 > BUDGET: return "SKIPPED", b"", "time budget"
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=25) as r: return "OK", r.read(), ""
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404: return "NONE", b"", "404"
+                      why = f"HTTP {e.code}"
+                  except Exception as e: why = type(e).__name__
+                  time.sleep(3 + 4 * a)
+              return "ERR", b"", why
+          def info(raw):
+              if not raw: return "empty (0 bytes)"
+              try: d = lzma.decompress(raw)
+              except Exception as e: return f"not lzma ({len(raw)} bytes)"
+              n = len(d) // 24
+              if n == 0: return "0 records"
+              f = struct.unpack(">IIIIIf", d[:24]); l = struct.unpack(">IIIIIf", d[-24:])
+              return f"{n} records, first offset {f[0]}s o={f[1]} c={f[2]}, last offset {l[0]}s"
+          def job(t):
+              i, kind, y, name, url = t
+              st, raw, why = get(url); res = info(raw) if st == "OK" else why
+              with lock:
+                  out.append(dict(id=i, kind=kind, year=y, name=name, status=("OK" if st == "OK" and raw else ("EMPTY" if st == "OK" else st)), detail=res, url=url))
+                  print(f"[{time.time() - T0:6.0f}s] {i} {y} {kind:6s} {out[-1]['status']:7s} {res}", flush=True)
+          tasks = []
+          for i in IDS:
+              I = i.upper()
+              for y in range(Y0, Y1 + 1):
+                  d = datetime.date(y, 6, 12)
+                  while d.weekday() >= 5: d += datetime.timedelta(days=1)
+                  B = f"https://datafeed.dukascopy.com/datafeed/{I}"
+                  tasks.append((i, "minute", y, "min_1", f"{B}/{y}/{d.month - 1:02d}/{d.day:02d}/BID_candles_min_1.bi5"))
+                  tasks.append((i, "hour", y, "hour_1", f"{B}/{y}/05/BID_candles_hour_1.bi5"))
+                  tasks.append((i, "day", y, "day_1", f"{B}/{y}/BID_candles_day_1.bi5"))
+          for nm in ("min_5", "min_15", "min_30", "min_60"):     # do other minute names exist at all? (control: xauusd, a normal 2020 weekday)
+              tasks.append(("xauusd", "names", 2020, nm, f"https://datafeed.dukascopy.com/datafeed/XAUUSD/2020/05/10/BID_candles_{nm}.bi5"))
+          print(f"{len(tasks)} requests, {WORKERS} workers, budget {BUDGET / 60:.0f} min", flush=True)
+          with ThreadPoolExecutor(WORKERS) as ex: list(ex.map(job, tasks))
+          os.makedirs("tf_out", exist_ok=True)
+          with open("tf_out/tf_probe.csv", "w", newline="") as f:
+              w = csv.DictWriter(f, fieldnames=["id", "kind", "year", "name", "status", "detail", "url"]); w.writeheader(); w.writerows(sorted(out, key=lambda r: (r["id"], r["kind"], r["year"])))
+          L = ["### Which files exist (old host)", "M = 1-minute file for 12 June, H = hourly file for June, D = daily file for the year; . = no file (404), ? = no answer / error, e = empty", ""]
+          sym = {"OK": None, "NONE": ".", "ERR": "?", "SKIPPED": "?", "EMPTY": "e"}
+          L.append("| instrument | " + " | ".join(str(y) for y in range(Y0, Y1 + 1)) + " |"); L.append("|---|" + "---|" * (Y1 - Y0 + 1))
+          for i in IDS:
+              cells = []
+              for y in range(Y0, Y1 + 1):
+                  c = ""
+                  for k, ch in (("minute", "M"), ("hour", "H"), ("day", "D")):
+                      r = next((r for r in out if r["id"] == i and r["year"] == y and r["kind"] == k), None)
+                      c += (ch if r and r["status"] == "OK" else sym.get(r["status"], "?") if r else "?")
+                  cells.append(c)
+              L.append(f"| {i} | " + " | ".join(cells) + " |")
+          L += ["", "names test (xauusd 2020-06-10): " + "; ".join(f"{r['name']}={r['status']}" for r in out if r["kind"] == "names")]
+          open("tf_out/summary.md", "w").write("\n".join(L)); print("\n".join(L))
+          if os.environ.get("GITHUB_STEP_SUMMARY"): open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(L) + "\n")
+          PYEOF_TF
+      - name: Probe
+        env:
+          IDS: ${{ inputs.ids || 'xagmxn,xagaud,xagdkk,xagnzd,xagtry,xagsgd,xagusd' }}
+          WORKERS: ${{ inputs.workers || '6' }}
+          BUDGET_MIN: "60"
+        run: python3 -u tfprobe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tf-probe
+          path: tf_out
+          if-no-files-found: warn
