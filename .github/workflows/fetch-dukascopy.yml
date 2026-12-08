@@ -28,8 +28,8 @@ on:
         description: "ONLY to redo instruments whose data was wrong: ids separated by comma, e.g. xaggbp,xaghkd,xaghuf (their stored pack is deleted, they start again). Normally empty."
         default: ""
   schedule:
-    - cron: "23 3 * * 1"      # weekly: all categories (new days + repair)
-    - cron: "41 */8 * * *"    # every 8 hours: restarts the metals chain if it was broken (e.g. a GitHub internal error); does nothing when everything is up to date
+    - cron: "23 3 * * 1"      # weekly: all categories that have a scale check (new days + repair)
+    - cron: "41 */8 * * *"    # every 8 hours: restarts the chain if it was broken (e.g. a GitHub internal error); does nothing when everything is up to date
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  CATEGORY: ${{ inputs.category || (github.event.schedule == '23 3 * * 1' && 'all' || 'metals') }}
+  CATEGORY: ${{ inputs.category || 'all' }}
   SHARDS: ${{ inputs.shards || '6' }}
   WORKERS: ${{ inputs.workers || '3' }}
   BUDGET_HOURS: ${{ inputs.budget_hours || '5.3' }}
@@ -120,8 +120,10 @@ jobs:
               cat = ENV("CATEGORY", "metals").strip().lower(); nsh = int(ENV("SHARDS", "6"))
               plan_rows = rd_csv("dukascopy_plan.csv"); real = {r["id"]: r for r in rd_csv("dukascopy_real_start.csv")}
               scale = {r["id"]: r["decimalFactor"] for r in rd_csv("dukascopy_scale.csv") if r["decimalFactor"]}
-              cats = PRIORITY if cat == "all" else [cat]
+              ANCHORED = ["metals", "forex"]                                       # categories that have a scale check (anchor); the others are switched on one by one
+              cats = [c for c in PRIORITY if c in ANCHORED or ENV("UNANCHORED", "") == "1"] if cat == "all" else [cat]
               if cat != "all" and cat not in PRIORITY: raise SystemExit("unknown category " + cat)
+              if cat != "all" and cat not in ANCHORED and ENV("UNANCHORED", "") != "1": raise SystemExit(f"category {cat} has no scale check yet - not downloaded on purpose (wrong scales would be stored)")
               sel = sorted([r for r in plan_rows if r["category"] in cats], key=lambda r: (PRIORITY.index(r["category"]), r["id"]))
               print("selected instruments:", len(sel), "categories:", cats)
               tags = sorted(set(r["release_tag"] for r in sel)); index = {}
@@ -158,6 +160,12 @@ jobs:
                           "checked_through": (row or {}).get("checked_through", ""), "days": int(r["days"]) if r["days"] else 0}
                   mm = re.fullmatch(r"(xau|xag)([a-z]{3})", i)
                   if mm and scale.get(mm.group(1) + "usd"): item["df_usd"] = scale[mm.group(1) + "usd"]
+                  if r["category"] == "forex" and len(i) == 6 and i[:3] in FXR_ALL and i[3:] in FXR_ALL and "usd" not in (i[:3], i[3:]):
+                      legs = {}
+                      for c in (i[:3], i[3:]):
+                          for lid, usdfirst in ((c + "usd", False), ("usd" + c, True)):
+                              if scale.get(lid): legs[c] = {"id": lid, "df": scale[lid], "usdfirst": usdfirst}; break
+                      item["legs"] = legs
                   if rep: item["repair"] = rep
                   if finished: item["days"] = len(rep)                              # only repair work
                   if not start: item["problem"] = "START_UNKNOWN"
@@ -380,7 +388,69 @@ jobs:
                  "pln": (3.5, 5.0), "ron": (4.0, 5.4), "sar": (3.7, 3.8), "sek": (8, 12), "sgd": (1.2, 1.5), "thb": (30, 38), "try": (15, 90), "zar": (13, 21)}
 
 
+          FXR_ALL = dict(FXR, usd=(1, 1), brl=(3.5, 7.0), inr=(60, 95), krw=(1000, 1600), twd=(28, 34), rub=(50, 130), cny=(6.2, 7.8), php=(50, 62), myr=(4.0, 5.0))
+
+
+          def _newest_days(y, n=2):
+              days = []; d = y
+              while len(days) < n:
+                  if d.weekday() < 5: days.append(d)
+                  d -= datetime.timedelta(days=1)
+              return days
+
+
+          def _med_close(res):
+              v = [float(x[3]) for (dd_, sd), mm in res.items() if sd == "BID" and mm for x in mm.values()]
+              return float(np.median(v)) if v else None
+
+
+          def _rate_k(c, p, usdfirst):
+              """leg price p of the pair (usd+c if usdfirst else c+usd) -> the k (10^k) that makes 'units of c per USD' plausible, with that rate"""
+              lo, hi = FXR_ALL[c]; ks = []
+              for k in range(-5, 6):
+                  pp = p * 10.0 ** k; r = pp if usdfirst else 1.0 / pp
+                  if lo <= r <= hi: ks.append((k, r))
+              return ks
+
+
+          def anchor_fx(i, inst, df, dec, y):
+              """forex: a USD pair must give a plausible rate; a cross must equal rate(B)/rate(A) from its two USD legs (newest data, tolerance 8%)"""
+              a, b = i[:3], i[3:]
+              if len(i) != 6 or a not in FXR_ALL or b not in FXR_ALL: return df, dec, ""
+              days = _newest_days(y)
+              ra, _ = old_days(i, days, df, dec); p = _med_close(ra)
+              if not p: return df, dec, "anchor not possible now (no newest data answered)"
+              if "usd" in (a, b):
+                  c = b if a == "usd" else a
+                  if c == "usd": return df, dec, ""
+                  ks = _rate_k(c, p, a == "usd")
+                  why = f"{c.upper()} rate {p:.6g}"
+              else:
+                  legs = inst.get("legs") or {}
+                  if a not in legs or b not in legs: return df, dec, "anchor not possible (no USD leg for this cross)"
+                  rates = {}
+                  for c in (a, b):
+                      lg = legs[c]; ldf = int(float(lg["df"])); ld = len(str(ldf)) - 1
+                      rl, _ = old_days(lg["id"], days, ldf, ld); pl = _med_close(rl)
+                      if not pl: return df, dec, "anchor not possible now (leg " + lg["id"] + " gave no newest data)"
+                      kk = _rate_k(c, pl, lg["usdfirst"])
+                      if len(kk) != 1: return df, dec, f"anchor unclear: leg {lg['id']} price {pl:.6g}"
+                      rates[c] = kk[0][1]
+                  exp = rates[b] / rates[a]
+                  ks = [(k, 0) for k in range(-5, 6) if abs(p * 10.0 ** k / exp - 1) <= 0.08]
+                  why = f"price {p:.6g} vs expected {exp:.6g} from USD legs"
+              if len(ks) != 1: return df, dec, f"anchor unclear: {why}"
+              k = ks[0][0]
+              if k == 0: return df, dec, f"anchor OK ({why})"
+              return df / 10.0 ** k, max(0, dec - k), f"SCALE_ANCHOR: newest prices are 10^{-k} off ({why}); scale corrected by 10^{k}"
+
+
           def anchor(i, inst, df, dec, y):
+              if inst.get("category") == "forex": return anchor_fx(i, inst, df, dec, y)
+              return anchor_metal(i, inst, df, dec, y)
+
+
+          def anchor_metal(i, inst, df, dec, y):
               """NEWEST data decides the scale: xau/xag<ccy> divided by xau/xag-usd must be a plausible exchange rate. If only a power of ten fixes it,
               the scale of this instrument is corrected (older eras are then converted to it by the scale-break rule). -> df, dec, note"""
               m = re.fullmatch(r"(xau|xag)([a-z]{3})", i)
