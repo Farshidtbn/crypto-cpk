@@ -71,7 +71,7 @@ jobs:
           #   dd.py plan      decide what is still to do, create releases, write todo.json
           #   dd.py shard     download for this shard's instruments (old host; new host only when it is open AND verified), upload .cpk
           #   dd.py finalize  merge INDEX.csv / GAPS.csv per release, print the summary, say whether to start another run
-          import os, sys, io, csv, json, time, lzma, subprocess, datetime, collections, threading, urllib.request, urllib.error, shutil
+          import math, decimal, os, sys, io, csv, json, time, lzma, subprocess, datetime, collections, threading, urllib.request, urllib.error, shutil
           from concurrent.futures import ThreadPoolExecutor
           import numpy as np
           sys.path.insert(0, os.environ.get("CPDIR", "."))
@@ -138,6 +138,8 @@ jobs:
               MAXTRY, WAIT = int(ENV("REPAIR_TRIES", "4")), int(ENV("REPAIR_WAIT_DAYS", "6"))
               reset = {x.strip().lower() for x in ENV("RESET", "").split(",") if x.strip()}
               for r in sel:                                                        # RESET = start these instruments again from scratch (wrong data found)
+                  ar = index.get(r["id"])                                           # one-time automatic reset of packs made before v28 that hold wrong candles
+                  if r["id"] in ("xagusd", "xaghuf") and ar and "[v28]" not in ar.get("note", "") and (ar.get("rows") or ar.get("first_utc")): reset.add(r["id"])
                   if r["id"] in reset:
                       index.pop(r["id"], None)
                       for suf in ("", ".new"): gh("release", "delete-asset", r["release_tag"], f"{r['id'].upper()}-1m.cpk{suf}", "-y", retries=2)
@@ -146,7 +148,7 @@ jobs:
                   i = r["id"]; rs = real.get(i, {}); verdict = rs.get("verdict", "")
                   start = rs.get("real_first_day", "") if verdict in ("OK_CONFIRMED", "M1_FOUND") and rs.get("best_timeframe", "m1") == "m1" else ""
                   row = index.get(i)
-                  if row and row.get("status") == "SUSPECT_SCALE": continue
+                  if row and row.get("status") == "SUSPECT_SCALE_JUMP": continue
                   first_day = (row or {}).get("first_utc", "")[:10]
                   rep = sorted({g["day"] for g in gapfile.get(i, []) if first_day and g["day"] > first_day and i not in reset and int(g.get("tries") or 0) < MAXTRY and (not g.get("last_try") or g["last_try"] <= str(TODAY() - datetime.timedelta(days=WAIT)))
                                 and (g["what"].startswith("ONLY") or datetime.date.fromisoformat(g["day"]).weekday() < 5)})
@@ -165,7 +167,8 @@ jobs:
               for c in cats:                                                         # balance by size, category after category (priority kept)
                   for t in sorted([t for t in work if t["category"] == c], key=lambda t: -t["days"]):
                       j = loads.index(min(loads)); shards[j].append(t); loads[j] += t["days"]
-              for j in range(k): shards[j].sort(key=lambda t: (PRIORITY.index(t["category"]), t["id"]))
+              first = [x.strip().lower() for x in ENV("FIRST", "xauusd,xagusd").split(",") if x.strip()]      # these instruments go to the front of their job
+              for j in range(k): shards[j].sort(key=lambda t: (t["id"] not in first, first.index(t["id"]) if t["id"] in first else 0, PRIORITY.index(t["category"]), t["id"]))
               for j, p in enumerate(probs): shards[j % k].append(p)                    # problems only produce an INDEX line, no requests
               os.makedirs("plan_out", exist_ok=True)
               json.dump({"shards": shards, "yesterday": str(y), "category": cat}, open("plan_out/todo.json", "w"))
@@ -335,6 +338,25 @@ jobs:
               return out
 
 
+          def rescale_row(r, kk):
+              out = list(r)
+              for j in range(1, 9): out[j] = format(decimal.Decimal(r[j]).scaleb(kk), "f")
+              return out
+
+
+          def rescale_ex(ex, kk):
+              names, cols, unit = ex; cols = dict(cols)
+              for c in names:
+                  if (c.startswith("bid_") or c.startswith("ask_")) and "volume" not in c:
+                      cols[c] = np.round(cols[c] * 10.0 ** kk, 8) if kk > 0 else np.round(cols[c] / 10.0 ** (-kk), 8)
+              return names, cols, unit
+
+
+          def dummy_day(m):
+              """a whole day of identical prices and zero volume = placeholder file, not a market"""
+              return bool(m) and len({x[:4] for x in m.values()}) == 1 and all(float(x[4]) == 0 for x in m.values())
+
+
           def pack_merge(existing, rows):
               """existing (names, cols, unit) | None  +  new csv rows -> blob, merged arrays; verified 64-bit identical + every new text cell"""
               buf = io.StringIO(); w = csv.writer(buf, lineterminator="\n"); w.writerow(HEAD); w.writerows(rows); data = buf.getvalue().encode()
@@ -365,7 +387,7 @@ jobs:
                   except Exception as e:
                       ex = None; notes.append(f"{i}: load error {e}")
                   heal = bool(ex) and FROM_NEW[0]
-                  failed = False; suspect = False; probed = False
+                  failed = False; suspect = False; probed = False; scale_fixes = []
                   last_day = datetime.datetime.fromtimestamp(int(ex[1][ex[0][0]][-1]), UTC).date() if ex else None
                   ct = datetime.date.fromisoformat(inst["checked_through"]) if inst.get("checked_through") else None
                   nxt = max([d for d in (last_day, ct) if d] or [None]) if (last_day or ct) else None
@@ -419,26 +441,37 @@ jobs:
                       n0, g0 = len(pend), len(gaps)
                       for d in good:
                           b, a = res[(d, "BID")], res[(d, "ASK")]
+                          if b is not None and a is not None and ex is None and not pend and dummy_day(b) and dummy_day(a): continue      # leading placeholder days (e.g. xagusd 2003: 0.375, volume 0)
                           if b is not None and a is not None: pend += mk_rows(d, b, a)
                           elif d.weekday() < 5 or (b is not None) != (a is not None):
                               nodata_wd += d.weekday() < 5
                               gaps.append({"symbol": i, "day": str(d), "what": "NO_DATA_BOTH_SIDES" if b is None and a is None else ("ONLY_BID" if a is None else "ONLY_ASK")})
-                      ref = float(pend[n0 - 1][4]) if n0 else (float(ex[1]["bid_close"][-1]) if ex else None)       # last known price
-                      if len(pend) > n0:
+                      fixed_here = 0
+                      while len(pend) > n0:
+                          ref = float(pend[n0 - 1][4]) if n0 else (float(ex[1]["bid_close"][-1]) if ex else None)       # last known price
                           byday = collections.OrderedDict()
                           for k in range(n0, len(pend)): byday.setdefault(int(pend[k][0]) // 86400, []).append(float(pend[k][4]))
                           prev, cut = ref, None
-                          for dn, vals in byday.items():                    # day by day: a jump by more than 4x between days = wrong scale / bad data
+                          for dn, vals in byday.items():                    # day by day: a jump by more than 4x between days = scale change / bad data
                               m = float(np.median(vals))
-                              if prev is not None and not (0.25 <= m / prev <= 4): cut = (dn, prev, m); break
+                              if prev is not None and prev > 0 and m > 0 and not (0.25 <= m / prev <= 4): cut = (dn, prev, m); break
                               prev = m
-                          if cut:
-                              cday = datetime.date(1970, 1, 1) + datetime.timedelta(days=cut[0])
-                              k0 = next(k for k in range(n0, len(pend)) if int(pend[k][0]) // 86400 == cut[0]); del pend[k0:]
-                              gaps[:] = [g for g in gaps[:g0] + [g for g in gaps[g0:] if g["day"] < str(cday)]]
-                              suspect = True; notes.append(f"{i}: SUSPECT_SCALE at {cday}: price {cut[1]:.4f} -> {cut[2]:.4f}; stored only the days before it"); print(notes[-1], flush=True)
-                              good = [d for d in good if d < cday]
-                              if not good: break
+                          if not cut: break
+                          cday = datetime.date(1970, 1, 1) + datetime.timedelta(days=cut[0]); lq = math.log10(cut[2] / cut[1]); kk = round(lq)
+                          k0 = next(k for k in range(n0, len(pend)) if int(pend[k][0]) // 86400 == cut[0])
+                          if kk != 0 and abs(kk) <= 4 and abs(lq - kk) <= 0.13 and fixed_here < 5:
+                              # exact power of ten = the data before this day was quoted in another scale. The NEWER scale is the real one (it matches the
+                              # current Dukascopy table), so everything stored before the break is multiplied by 10^kk. Continuity is checked below.
+                              ex = rescale_ex(ex, kk) if ex else ex
+                              for k in range(k0): pend[k] = rescale_row(pend[k], kk)
+                              fixed_here += 1; scale_fixes.append(f"{cday}:x10^{kk}")
+                              notes.append(f"{i}: SCALE_FIX at {cday}: price {cut[1]:.4f} -> {cut[2]:.4f}; all earlier candles multiplied by 10^{kk}"); print(notes[-1], flush=True)
+                              continue
+                          del pend[k0:]; gaps[:] = gaps[:g0] + [g for g in gaps[g0:] if g["day"] < str(cday)]
+                          suspect = True; notes.append(f"{i}: SUSPECT_SCALE_JUMP at {cday}: price {cut[1]:.4f} -> {cut[2]:.4f} (not a power of 10); stored only the days before it"); print(notes[-1], flush=True)
+                          good = [d for d in good if d < cday]
+                          break
+                      if suspect and not good: break
                       checked = good[-1]; nxt = checked + datetime.timedelta(days=1)
                       if suspect: break
                       if time.time() - flushed > 45 * 60:
@@ -465,12 +498,14 @@ jobs:
                       except Exception as e: notes.append(f"{i}: repair failed: {str(e)[:100]}"); print(notes[-1], flush=True)
                   st = "COMPLETE" if nxt > y else "PARTIAL"
                   if ex is None and st == "COMPLETE": st = "NO_DATA"
-                  if suspect: st = "SUSPECT_SCALE"; row["note"] = "price jumped >4x between blocks - check scale; not stored from there"
+                  if suspect: st = "SUSPECT_SCALE_JUMP"; row["note"] = "price jump >4x that is not a power of 10 - check by hand; not stored from there"
+                  if scale_fixes: row["note"] = (row.get("note", "") + " scale fixed at " + ",".join(scale_fixes))[:200].strip()
                   if ex:
                       ts = ex[1][ex[0][0]]; bc = ex[1]["bid_close"]; row.update(first_utc=f"{datetime.datetime.fromtimestamp(int(ts[0]), UTC):%Y-%m-%d %H:%M}", last_utc=f"{datetime.datetime.fromtimestamp(int(ts[-1]), UTC):%Y-%m-%d %H:%M}",
                                                                         rows=len(ts), first_bid_close=f"{bc[0]:.{dec}f}", last_bid_close=f"{bc[-1]:.{dec}f}")
                   row.update(checked_through=str(checked) if (checked and (ex is not None or st != "PARTIAL" or total_added)) else inst.get("checked_through", ""), status=st,
                              source="+".join(sorted(srcs)) if srcs else "", nodata_weekdays=nodata_wd, added_rows=total_added)
+                  row["note"] = (row.get("note", "") + " [v28]").strip()
                   parts.append(row); print(f"== {i}: {st}, added {total_added:,} rows, checked through {checked}", flush=True)
               os.makedirs("part_out", exist_ok=True)
               for name, rows, cols in (("index_part", parts, IDX_COLS), ("gaps_part", gaps, ["symbol", "day", "what"]), ("repair_part", repairs, ["symbol", "day", "result", "what"])):
